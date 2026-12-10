@@ -1,4 +1,5 @@
 import { Schema, model, models } from "mongoose";
+import { GENDER_POLICIES } from "./Accommodation";
 
 const schema = new Schema(
   {
@@ -15,6 +16,11 @@ const schema = new Schema(
         accommodation: { type: Schema.Types.ObjectId, ref: "Accommodation", required: true },
         isAvailable: { type: Boolean, default: true },
         pricePerDay: { type: Number, required: true, min: 0 },
+        // Per-event override; null inherits the accommodation's own policy.
+        genderPolicy: { type: String, enum: GENDER_POLICIES, default: null },
+        // How an event site sells this tier — per head or the whole unit once.
+        // null lets the event site infer it from the room's capacity.
+        pricingMode: { type: String, enum: ["per_person", "flat"], default: null },
       },
     ],
   },

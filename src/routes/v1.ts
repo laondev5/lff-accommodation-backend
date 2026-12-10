@@ -2,10 +2,12 @@ import { Router } from "express";
 import { z } from "zod";
 import { ApiKey } from "../models/ApiKey";
 import { Booking } from "../models/Booking";
+import { Event } from "../models/Event";
 import { Payment } from "../models/Payment";
+import { genderAvailability } from "../services/availability";
 import { cancelBooking, requestExtension } from "../services/booking";
 import { profileUrl } from "../services/email";
-import { notFound } from "../utils/AppError";
+import { badRequest, notFound } from "../utils/AppError";
 import { extendBody, pageSchema } from "../utils/schemas";
 import { bookingView, buildPublicRouter, publicBankAccounts } from "./public";
 
@@ -22,6 +24,63 @@ export function buildV1Router() {
     if (!b) throw notFound("Booking");
     return b;
   };
+
+  /**
+   * The event this key was generated for, with every accommodation it left
+   * open and how many units remain for the full event. This is what an event
+   * booking site (the Sorting Out CRM) mirrors into its own catalogue.
+   */
+  r.get("/event", async (req, res) => {
+    if (!req.apiKeyEventId) throw badRequest("This API key is not linked to an event", "NO_EVENT");
+
+    const ev: any = await Event.findOne({ _id: req.apiKeyEventId, isActive: true })
+      .populate("accommodations.accommodation", "name description type capacity totalUnits amenities images basePricePerDay isLocked deletedAt genderPolicy")
+      .lean();
+    if (!ev) throw notFound("Event");
+
+    const open = ev.accommodations.filter(
+      (a: any) => a.isAvailable && a.accommodation && !a.accommodation.isLocked && !a.accommodation.deletedAt,
+    );
+
+    const accommodations = await Promise.all(
+      open.map(async (entry: any) => {
+        const acc = entry.accommodation;
+        const policy = entry.genderPolicy ?? acc.genderPolicy ?? "mixed";
+        const occ = await genderAvailability(acc._id, ev.startDate, ev.endDate, {
+          totalUnits: acc.totalUnits ?? 1,
+          capacity: acc.capacity ?? 1,
+        });
+        return {
+          id: String(acc._id),
+          name: acc.name,
+          description: acc.description ?? "",
+          type: acc.type,
+          capacity: acc.capacity ?? 1,
+          totalUnits: acc.totalUnits ?? 1,
+          unitsLeft: occ.unitsLeft,
+          isFull: occ.isFull,
+          // Beds that can still be added for each gender without mixing rooms.
+          genderPolicy: policy,
+          maleBedsLeft: policy === "female_only" ? 0 : occ.maleBedsLeft,
+          femaleBedsLeft: policy === "male_only" ? 0 : occ.femaleBedsLeft,
+          // How the event site should sell it; explicit choice wins.
+          pricingMode: entry.pricingMode ?? ((acc.capacity ?? 1) > 1 ? "per_person" : "flat"),
+          pricePerDay: entry.pricePerDay,
+          basePricePerDay: acc.basePricePerDay,
+          amenities: acc.amenities ?? [],
+          images: acc.images ?? [],
+        };
+      }),
+    );
+
+    res.json({
+      success: true,
+      data: {
+        event: { id: String(ev._id), name: ev.name, description: ev.description, startDate: ev.startDate, endDate: ev.endDate },
+        accommodations,
+      },
+    });
+  });
 
   r.get("/bookings", async (req, res) => {
     const q = pageSchema.extend({ email: z.string().email().optional(), phone: z.string().optional(), status: z.string().optional() }).parse(req.query);

@@ -9,10 +9,10 @@ import { getSettings } from "../models/Settings";
 import { blockedRanges, quote, unitsLeftNow } from "../services/availability";
 import { profileUrl } from "../services/email";
 import { cancelBooking, createBooking, requestExtension, submitTransferProof, verifyPaystackPayment } from "../services/booking";
-import { AppError, notFound } from "../utils/AppError";
+import { AppError, badRequest, notFound } from "../utils/AppError";
 import { createBookingBody, extendBody, objectId, pageSchema, quoteQuery, transferProofBody } from "../utils/schemas";
 
-const PUBLIC_ACC_FIELDS = "name description type capacity totalUnits amenities images basePricePerDay";
+const PUBLIC_ACC_FIELDS = "name description type capacity totalUnits amenities images basePricePerDay genderPolicy";
 
 export async function publicBankAccounts() {
   const s = await getSettings();
@@ -123,7 +123,25 @@ export function buildPublicRouter(source: "web" | "api") {
   // ---- booking -----------------------------------------------------------------------------
   r.post("/bookings", async (req, res) => {
     const body = createBookingBody.parse(req.body);
-    const result = await createBooking(body, { source, apiKeyId: req.apiKeyId });
+
+    // A key generated from an event locks every call to that event.
+    const scopedEvent = req.apiKeyEventId;
+    if (scopedEvent && body.eventId && body.eventId !== scopedEvent) {
+      throw badRequest("This API key belongs to a different event", "EVENT_MISMATCH");
+    }
+    if (body.paymentMethod === "cash" && !scopedEvent) {
+      throw badRequest("Cash bookings are only accepted from the registration integration", "CASH_NOT_ALLOWED");
+    }
+
+    const result = await createBooking(
+      {
+        ...body,
+        bedsMale: body.bedsMale,
+        bedsFemale: body.bedsFemale,
+        eventId: scopedEvent ?? body.eventId,
+      },
+      { source, apiKeyId: req.apiKeyId },
+    );
     const { booking, payment } = result as any;
     res.status(201).json({
       success: true,

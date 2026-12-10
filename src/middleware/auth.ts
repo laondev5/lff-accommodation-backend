@@ -13,6 +13,7 @@ declare global {
       adminId?: string;
       role?: "admin" | "manager";
       apiKeyId?: string;
+      apiKeyEventId?: string;
       rawBody?: Buffer;
     }
   }
@@ -54,8 +55,9 @@ export const requireRole =
 export async function requireApiKey(req: Request, _res: Response, next: NextFunction) {
   const key = req.headers["x-api-key"];
   if (typeof key !== "string" || !key) throw new AppError(401, "Missing x-api-key header", "UNAUTHORIZED");
-  const doc = await ApiKey.findOneAndUpdate({ keyHash: sha256(key), active: true }, { lastUsedAt: new Date() }).select("_id");
+  const doc = await ApiKey.findOneAndUpdate({ keyHash: sha256(key), active: true }, { lastUsedAt: new Date() }).select("_id event");
   if (!doc) throw new AppError(401, "Invalid or revoked API key", "UNAUTHORIZED");
   req.apiKeyId = doc.id;
+  req.apiKeyEventId = doc.event ? String(doc.event) : undefined;
   next();
 }

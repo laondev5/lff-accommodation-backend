@@ -1,10 +1,12 @@
 import { Types } from "mongoose";
 import { env, primaryClientUrl } from "../config/env";
+import { Accommodation, type GenderPolicy } from "../models/Accommodation";
 import { Booking } from "../models/Booking";
+import { Event } from "../models/Event";
 import { Payment } from "../models/Payment";
 import { AppError, badRequest, conflict, notFound } from "../utils/AppError";
 import { bookingCode, DAY, fmtDate, HOUR, money, paymentReference, randomToken } from "../utils/helpers";
-import { findConflicts, maxConcurrent, occupancy, quote } from "./availability";
+import { findConflicts, maxRooms, occupancy, quote } from "./availability";
 import { bookingConfirmedEmail, endedEmail, paymentReceivedEmail, sendEmail } from "./email";
 import { emitWebhook, notifyAdmins, notifyVisitor } from "./notify";
 import { initializeTransaction, verifyTransaction } from "./paystack";
@@ -16,6 +18,7 @@ export interface VisitorInput {
   email: string;
   phone: string;
   whatsapp: string;
+  gender?: "male" | "female";
 }
 
 // ---- helpers ---------------------------------------------------------------------------------
@@ -26,10 +29,13 @@ export const webhookPayload = (b: any) => ({
   code: b.code,
   status: b.status,
   accommodationId: String(b.accommodation?._id ?? b.accommodation),
+  eventId: b.event ? String(b.event) : undefined,
   startDate: b.startDate,
   endDate: b.endDate,
   durationDays: b.durationDays,
   totalAmount: b.totalAmount,
+  bedsMale: b.bedsMale ?? 0,
+  bedsFemale: b.bedsFemale ?? 0,
   visitor: b.visitor,
 });
 
@@ -53,15 +59,65 @@ export interface CreateBookingInput {
   startDate: Date;
   durationDays: number;
   visitor: VisitorInput;
+  bedsMale?: number;
+  bedsFemale?: number;
   paymentMethod: PayMethod;
+  eventId?: string;
   callbackUrl?: string;
 }
 
 export async function createBooking(input: CreateBookingInput, ctx: { source: "web" | "api" | "admin"; apiKeyId?: string }) {
   if (input.startDate.getTime() < Date.now() - 12 * HOUR) throw badRequest("Start date cannot be in the past", "INVALID_DATE");
 
+  const stayEnd = new Date(input.startDate.getTime() + input.durationDays * DAY);
+
+  const acc = await Accommodation.findOne({ _id: input.accommodationId, deletedAt: null, isLocked: false }).lean();
+  if (!acc) throw notFound("Accommodation");
+
+  let policy: GenderPolicy = acc.genderPolicy ?? "mixed";
+
+  // An event-scoped booking must stay inside the event and on a tier the
+  // event left open — the price quote alone would let a caller book any date.
+  if (input.eventId) {
+    if (!Types.ObjectId.isValid(input.eventId)) throw badRequest("Unknown event", "EVENT_NOT_FOUND");
+    const event = await Event.findOne({ _id: input.eventId, isActive: true }).lean();
+    if (!event) throw badRequest("This event is not open for booking", "EVENT_NOT_FOUND");
+    if (input.startDate < event.startDate || stayEnd > event.endDate) {
+      throw badRequest(`Bookings for "${event.name}" must fall between ${fmtDate(event.startDate)} and ${fmtDate(event.endDate)}`, "OUTSIDE_EVENT");
+    }
+    const entry = event.accommodations.find((a: { accommodation: Types.ObjectId; isAvailable: boolean }) => a.accommodation.equals(input.accommodationId));
+    if (!entry || !entry.isAvailable) throw conflict(`This accommodation is not open for "${event.name}"`, "NOT_AVAILABLE");
+    if (entry.genderPolicy) policy = entry.genderPolicy as GenderPolicy;
+  }
+
+  // Who the beds are for. A single visitor defaults to one bed of their own
+  // gender; a registration site booking for a party sends the split itself.
+  const bedsMale = Math.max(0, Math.round(input.bedsMale ?? (input.visitor.gender === "male" ? 1 : 0)));
+  const bedsFemale = Math.max(0, Math.round(input.bedsFemale ?? (input.visitor.gender === "female" ? 1 : 0)));
+  const needsGender = (acc.capacity ?? 1) > 1 || policy !== "mixed";
+
+  if (needsGender && !input.visitor.gender) {
+    throw badRequest("Please tell us whether the guest is male or female — this accommodation keeps men's and women's rooms separate.", "GENDER_REQUIRED");
+  }
+  if (policy === "male_only" && bedsFemale > 0) throw conflict("This accommodation is reserved for men.", "GENDER_MISMATCH");
+  if (policy === "female_only" && bedsMale > 0) throw conflict("This accommodation is reserved for women.", "GENDER_MISMATCH");
+
   const q = await quote(input.accommodationId, input.startDate, input.durationDays);
-  if (!q.available) throw conflict(q.reasons.join(". "), "NOT_AVAILABLE");
+  // quote() only counts rooms, so it calls a partly-filled room "full" — that
+  // would refuse the second guest of a shared room. Price/stay problems still
+  // stop the booking; the room question is answered by packing this party in.
+  const blocking = q.reasons.filter((r) => !r.startsWith("Fully booked"));
+  if (blocking.length) throw conflict(blocking.join(". "), "NOT_AVAILABLE");
+  const sharing = await findConflicts(input.accommodationId, q.startDate, q.endDate)
+    .select("startDate endDate bedsMale bedsFemale visitor.gender")
+    .lean();
+  const roomsNeeded = maxRooms(
+    [...(sharing as unknown as Parameters<typeof maxRooms>[0]), { startDate: q.startDate, endDate: q.endDate, bedsMale, bedsFemale }],
+    q.startDate,
+    q.endDate,
+    acc.capacity ?? 1,
+  );
+  if (roomsNeeded > q.totalUnits) throw conflict("Fully booked for part of the selected period", "NOT_AVAILABLE");
 
   const now = new Date();
   const holdMinutes = input.paymentMethod === "paystack" ? env.PAYSTACK_HOLD_MINUTES : env.BANK_TRANSFER_HOLD_MINUTES;
@@ -73,6 +129,9 @@ export async function createBooking(input: CreateBookingInput, ctx: { source: "w
         code: bookingCode(),
         accommodation: input.accommodationId,
         visitor: input.visitor,
+        bedsMale,
+        bedsFemale,
+        event: input.eventId ?? null,
         startDate: q.startDate,
         endDate: q.endDate,
         durationDays: q.durationDays,
@@ -92,8 +151,8 @@ export async function createBooking(input: CreateBookingInput, ctx: { source: "w
   }
 
   // Race guard: if someone else grabbed an overlapping slot first, back off.
-  const earlier = (await findConflicts(booking.accommodation, q.startDate, q.endDate, booking._id).select("startDate endDate").lean()).filter((c: any) => c._id.toString() < booking._id.toString());
-  if (maxConcurrent([...earlier, booking], q.startDate, q.endDate) > q.totalUnits) {
+  const earlier = (await findConflicts(booking.accommodation, q.startDate, q.endDate, booking._id).select("startDate endDate bedsMale bedsFemale visitor.gender").lean()).filter((c: any) => c._id.toString() < booking._id.toString());
+  if (maxRooms([...earlier, booking], q.startDate, q.endDate, acc.capacity ?? 1) > q.totalUnits) {
     await booking.deleteOne();
     throw conflict("Sorry, this accommodation was just booked by someone else", "NOT_AVAILABLE");
   }

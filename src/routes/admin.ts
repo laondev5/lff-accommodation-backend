@@ -2,7 +2,7 @@ import { Router } from "express";
 import { z } from "zod";
 import { requireAdmin, requireRole } from "../middleware/auth";
 import teamRoutes from "./team";
-import { Accommodation, ACCOMMODATION_TYPES } from "../models/Accommodation";
+import { Accommodation, ACCOMMODATION_TYPES, GENDER_POLICIES } from "../models/Accommodation";
 import { ApiKey } from "../models/ApiKey";
 import { Booking, BOOKING_STATUSES } from "../models/Booking";
 import { Event } from "../models/Event";
@@ -78,6 +78,7 @@ const accommodationBody = z.object({
   amenities: z.array(z.string().trim().min(1).max(60)).max(30).default([]),
   images: z.array(z.string().url()).max(12).default([]),
   basePricePerDay: z.coerce.number().min(0).max(100_000_000),
+  genderPolicy: z.enum(GENDER_POLICIES).default("mixed"),
   isLocked: z.boolean().optional(),
 });
 
@@ -147,7 +148,13 @@ r.delete("/accommodations/:id", async (req, res) => {
 });
 
 // ---- events ------------------------------------------------------------------------------------
-const eventEntry = z.object({ accommodation: objectId, isAvailable: z.boolean().default(true), pricePerDay: z.coerce.number().min(0).max(100_000_000) });
+const eventEntry = z.object({
+  accommodation: objectId,
+  isAvailable: z.boolean().default(true),
+  pricePerDay: z.coerce.number().min(0).max(100_000_000),
+  genderPolicy: z.enum(GENDER_POLICIES).nullish(),
+  pricingMode: z.enum(["per_person", "flat"]).nullish(),
+});
 const eventBody = z.object({
   name: z.string().trim().min(2).max(150),
   description: z.string().trim().max(3000).default(""),
@@ -205,9 +212,65 @@ r.put("/events/:id/accommodations", async (req, res) => {
 });
 
 r.delete("/events/:id", async (req, res) => {
-  const ev = await Event.findByIdAndDelete(objectId.parse(req.params.id));
+  const id = objectId.parse(req.params.id);
+  await ApiKey.updateMany({ event: id }, { active: false });
+  const ev = await Event.findByIdAndDelete(id);
   if (!ev) throw notFound("Event");
   ok(res, { deleted: true });
+});
+
+// ---- event integration API ------------------------------------------------------------------------
+r.get("/events/:id/api-keys", async (req, res) => {
+  const id = objectId.parse(req.params.id);
+  const keys = await ApiKey.find({ event: id }).select("-keyHash -webhookSecret").sort({ createdAt: -1 }).lean();
+  ok(res, keys);
+});
+
+/**
+ * Mint (or rotate) the API key a booking site uses for this event. The key is
+ * scoped: it only sees this event's open accommodations and can only book
+ * inside the event's dates. The raw key and signing secret are shown once.
+ */
+r.post("/events/:id/api-key", async (req, res) => {
+  const id = objectId.parse(req.params.id);
+  const body = z
+    .object({ webhookUrl: z.string().url().or(z.literal("")).optional(), regenerate: z.boolean().optional() })
+    .parse(req.body ?? {});
+
+  const ev = await Event.findById(id).lean();
+  if (!ev) throw notFound("Event");
+
+  if (body.regenerate) await ApiKey.updateMany({ event: id }, { active: false });
+
+  const raw = `lff_live_${randomToken(24)}`;
+  const webhookSecret = randomToken(16);
+  const name = `${ev.name} - event integration`;
+
+  await ApiKey.create({
+    name,
+    prefix: raw.slice(0, 10),
+    keyHash: sha256(raw),
+    webhookUrl: body.webhookUrl || undefined,
+    webhookSecret,
+    event: ev._id,
+    purpose: "event",
+  });
+
+  const apiBaseUrl = `${req.protocol}://${req.get("host")}/api/v1`;
+  ok(
+    res,
+    {
+      eventId: String(ev._id),
+      eventName: ev.name,
+      name,
+      key: raw,
+      webhookSecret,
+      apiBaseUrl,
+      webhookUrl: body.webhookUrl || "",
+    },
+    undefined,
+    201,
+  );
 });
 
 // ---- bookings / occupants ------------------------------------------------------------------------

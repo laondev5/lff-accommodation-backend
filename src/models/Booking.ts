@@ -7,12 +7,18 @@ const schema = new Schema(
   {
     code: { type: String, required: true, unique: true },
     accommodation: { type: Schema.Types.ObjectId, ref: "Accommodation", required: true, index: true },
+    event: { type: Schema.Types.ObjectId, ref: "Event", default: null, index: true },
     visitor: {
       name: { type: String, required: true, trim: true },
       email: { type: String, required: true, lowercase: true, trim: true, index: true },
       phone: { type: String, required: true, trim: true },
       whatsapp: { type: String, required: true, trim: true },
+      gender: { type: String, enum: ["male", "female"] },
     },
+    // Beds this booking occupies, split by gender. Used to keep men's and
+    // women's rooms apart in shared accommodation; 0/0 counts as one whole unit.
+    bedsMale: { type: Number, default: 0, min: 0 },
+    bedsFemale: { type: Number, default: 0, min: 0 },
     startDate: { type: Date, required: true },
     endDate: { type: Date, required: true },
     durationDays: { type: Number, required: true, min: 1 },
